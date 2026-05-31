@@ -1,0 +1,14 @@
+[project]
+name = "local-ocr-service"
+version = "0.1.0"
+description = "Local OCR service using RapidOCR and OpenVINO NPU"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.136.3",
+    "numpy>=2.4.6",
+    "openvino>=2026.2.0",
+    "pillow>=12.2.0",
+    "python-multipart>=0.0.30",
+    "rapidocr>=3.8.1",
+    "uvicorn[standard]>=0.48.0",
+]

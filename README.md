@@ -9,6 +9,14 @@
 
 ## 启动
 
+同步项目环境：
+
+```powershell
+uv sync
+```
+
+启动服务：
+
 ```powershell
 uv run uvicorn server:app --host 127.0.0.1 --port 8080
 ```
@@ -40,13 +48,13 @@ curl.exe -X POST "http://127.0.0.1:8080/ocr" -F "file=@test.png"
 确认 OpenVINO 能看到 NPU：
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from openvino import Core; c=Core(); print(c.available_devices); print(c.get_property('NPU', 'FULL_DEVICE_NAME'))"
+uv run python -c "from openvino import Core; c=Core(); print(c.available_devices); print(c.get_property('NPU', 'FULL_DEVICE_NAME'))"
 ```
 
 确认 `server.py` 可编译：
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile server.py
+uv run python -m py_compile server.py
 ```
 
 ## 预编译评估
