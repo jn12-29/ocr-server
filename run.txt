@@ -1,1 +1,5 @@
-uv run uvicorn server:app --host 127.0.0.1 --port 8080
+# NPU default path
+uv run python server.py --device npu --host 127.0.0.1 --port 8080
+
+# CPU fallback path
+uv run python server.py --device cpu --host 127.0.0.1 --port 8080

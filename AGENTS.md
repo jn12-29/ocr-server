@@ -12,7 +12,9 @@
 
 ## 常用命令
 
-- 启动服务：`uv run uvicorn server:app --host 127.0.0.1 --port 8080`
+- 启动服务：`uv run python server.py --device npu --host 127.0.0.1 --port 8080`
+- CPU 启动服务：`uv run python server.py --device cpu --host 127.0.0.1 --port 8080`
+- 本机常用启动命令记录在 `run.txt`，至少保留 NPU 和 CPU 示例。
 - 同步环境：`uv sync`
 - 安装依赖：`uv add <package>`
 - 语法检查：`uv run python -m py_compile server.py`
@@ -21,7 +23,9 @@
 
 ## 当前运行约定
 
-- 默认 OpenVINO 设备为 `NPU`，可通过 `OCR_OPENVINO_DEVICE` 覆盖。
+- 默认 OpenVINO 设备为 `NPU`，启动服务时优先通过 `--device cpu|npu` 指定，也可通过 `OCR_OPENVINO_DEVICE` 覆盖。
 - RapidOCR 的 OpenVINO 原实现固定编译到 `CPU`，本项目在 `server.py` 中替换 session，使 Det/Cls/Rec 三段模型编译到指定 OpenVINO 设备。
-- Intel NPU 不接受 RapidOCR 默认 ONNX 模型的完全动态 shape；当前实现按真实输入 shape 做静态 reshape 后再编译。
-- 首次遇到新 shape 会有 NPU 编译延迟；相关评估见 `docs/openvino-npu-precompile-evaluation.md`。
+- CPU 路径使用 OpenVINO 动态输入模型，启动时每个模型编译一次。
+- Intel NPU 不接受 RapidOCR 默认 ONNX 模型的完全动态 shape；NPU 路径会把输入映射到有限 bucket，再做静态 reshape 编译。
+- NPU 路径默认启用 OpenVINO 磁盘缓存、进程内 LRU compiled model cache、Det/Cls/Rec bucket padding，以及超大 Det shape 等比例缩小。
+- 运行开关见 README；预编译、截图 shape 分布和 bucket 策略见 `docs/` 下的 OpenVINO NPU 文档。

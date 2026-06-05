@@ -4,13 +4,13 @@
 
 预编译可以显著降低请求路径上的首次编译延迟，但不能通过“枚举所有尺寸”彻底解决问题。当前 RapidOCR 流程会产生连续变化的动态 shape，尤其是识别模型的文本行宽度和 batch 维度；如果不做 shape 归一化，预编译集合会膨胀且仍会漏命中。
 
-推荐路线是：
+当前运行路线是：
 
-1. 立即启用 OpenVINO `CACHE_DIR`，让同一模型、设备、shape 在重启后从磁盘缓存加载。
-2. 进程内维护按 `(model_path, input_shape)` keyed 的 compiled model cache，不要只保留最后一个 shape。
-3. 启动时预编译一小组高频 shape，覆盖最常见的整图检测、方向分类和识别宽度。
-4. 后续再做识别宽度 bucket 和固定 batch padding，把连续 shape 收敛到有限集合。
-5. 只有在检测阶段仍然频繁编译时，再考虑检测输入 bucket；这一步会影响图像缩放和框坐标映射，风险高于识别阶段。
+1. 启用 OpenVINO `CACHE_DIR`，让同一模型、设备、shape 在重启后从磁盘缓存加载。
+2. 每个模型 session 内维护按输入 shape keyed 的 compiled model LRU cache，不只保留最后一个 shape。
+3. `OCR_OPENVINO_PREWARM=1` 时启动预编译一小组高频 bucket，默认关闭。
+4. 对 Rec/Cls 做宽度或 batch bucket padding，把连续 shape 收敛到有限集合。
+5. 对 Det 做有限 bucket padding，并在超大或超宽输入上先等比例缩小到配置上限。
 
 ## 当前状态
 
@@ -25,9 +25,9 @@
 
 RapidOCR 默认 OpenVINO session 固定编译到 `CPU`。当前项目在 `server.py` 中替换了 session，使 Det、Cls、Rec 三段模型使用 OpenVINO，并默认编译到 `NPU`。
 
-当前实现只保留每个模型最近一次编译的 shape。连续请求相同 shape 时会复用 session；如果请求在多个 shape 之间切换，旧 shape 仍可能再次触发编译。进程内多 shape cache 是本报告建议的后续改进，不是当前已实现能力。
+CPU 路径使用 OpenVINO 动态输入模型，启动时每个模型编译一次。NPU 路径按静态 shape 编译，并通过 OpenVINO 磁盘缓存、进程内 LRU compiled model cache、bucket padding 和可选 prewarm 降低重复编译成本。
 
-NPU 不能直接编译 RapidOCR 默认的完全动态 ONNX 输入。直接编译原模型会失败，原因是输入维度没有上界。将模型按真实输入 shape 做静态 `reshape` 后，Det、Cls、Rec 均可编译到 `NPU`。
+NPU 不能直接编译 RapidOCR 默认的完全动态 ONNX 输入。直接编译原模型会失败，原因是输入维度没有上界。将模型按 NPU 路径准备后的静态 shape 做 `reshape` 后，Det、Cls、Rec 均可编译到 `NPU`。
 
 ## 实测编译时间
 
@@ -158,12 +158,12 @@ width = int(48 * max(320 / 48, max_wh_ratio))
 
 如果不做 batch padding，还要为 Cls/Rec 覆盖 batch `1..6`，预编译数量会显著增加。
 
-### 方案 C：识别宽度 bucket + 固定 batch padding
+### 方案 C：识别宽度 bucket + batch bucket padding
 
 做法：
 
-- 将识别宽度向上取整到有限 bucket，例如 `320, 384, 512, 768, 1024, 1536`。
-- 将 Rec/Cls batch padding 到固定 batch，例如 6。
+- 将识别宽度向上取整到有限 bucket，例如当前实现的 `320, 384, 512, 768, 1024, 1536, 2048, 3072`。
+- 将 Rec/Cls batch padding 到有限 bucket，例如当前实现的 `1, 2, 4, 6`。
 - 输出后只保留真实样本对应的结果。
 
 优点：
@@ -174,7 +174,6 @@ width = int(48 * max(320 / 48, max_wh_ratio))
 
 缺点：
 
-- 需要改 RapidOCR 识别/分类调用路径。
 - `return_word_box=True` 时，词框映射依赖 `max_wh_ratio`，需要额外校准。
 - 大 bucket 会增加单次推理计算量。
 
@@ -183,11 +182,12 @@ width = int(48 * max(320 / 48, max_wh_ratio))
 - 服务需要稳定低延迟。
 - 输入文本行宽度分布不固定。
 
-### 方案 D：检测输入 bucket
+### 方案 D：检测 tensor bucket
 
 做法：
 
-- 将整图检测输入 padding/resize 到有限 bucket，例如屏幕横图、屏幕竖图、A4 文档等。
+- 将 Det 预处理后的 tensor padding/resize 到有限 bucket，例如屏幕横图、屏幕竖图、A4 文档等。
+- 对超过配置上限的 Det tensor 先等比例缩小，再 padding 到 bucket。
 
 优点：
 
@@ -201,60 +201,58 @@ width = int(48 * max(320 / 48, max_wh_ratio))
 
 适用场景：
 
-- 已经收集到真实请求统计，确认 Det 编译仍是主要延迟来源。
+- 已经收集到真实请求统计，确认 Det exact shape 分布过散或超宽 shape 会影响稳定性。
 - 有足够回归样本验证 boxes。
 
-## 推荐实施顺序
+## 当前实现分层
 
-### 第一阶段：缓存与多 shape 复用
+### 缓存与多 shape 复用
 
 目标：在不改变 OCR 结果的前提下减少重复编译。
 
-- 新增 `OCR_OPENVINO_CACHE_DIR`，默认 `.openvino_cache`。
+- `OCR_OPENVINO_CACHE_DIR` 默认 `.openvino_cache`。
 - 对 `Core` 设置 `NPU` 的 `CACHE_DIR`。
-- 将当前单个 `self.session` 改为进程内 LRU cache，例如最多保留 16 个 compiled model。
-- key 使用 `(model_path, input_shape, device_name)`。
-- 保留现有真实 shape 编译逻辑。
+- 每个模型 session 内使用进程内 LRU cache，默认最多保留 16 个 compiled model。
+- cache key 使用输入 shape；模型路径和设备由当前 session 隐含限定。
 
-预期收益：
+收益：
 
 - 同一进程内重复 shape 不再重编译。
 - 服务重启后已见过的 shape 从磁盘缓存加载。
-- 不改变识别结果。
 
-### 第二阶段：启动预热
+### 启动预热
 
 目标：把高频 shape 的编译成本移出首个用户请求。
 
-- 新增可配置预热列表，例如 `OCR_OPENVINO_PREWARM=1`。
-- 启动时预编译 Det 常见整图 shape、Cls 固定 shape、Rec 常见宽度。
+- `OCR_OPENVINO_PREWARM=1` 时启用预热，默认关闭。
+- 启动时预编译 Det 常见 bucket、Cls 固定 shape、Rec 常见宽度。
 - 预热失败时记录错误并继续启动，避免单个低频 shape 阻塞服务。
 
-预期收益：
+收益：
 
 - 高频场景首请求无编译等待。
 - 配合磁盘缓存后，第二次启动预热很快。
 
-### 第三阶段：Rec/Cls bucket 化
+### Rec/Cls bucket 化
 
 目标：减少新 shape 的产生，而不是只提前编译。
 
 - Rec 宽度向上取整到有限 bucket。
-- Rec/Cls batch padding 到固定 batch 6。
-- 默认 `return_word_box=False` 时优先上线；如果需要 word box，再单独校准。
+- Rec/Cls batch padding 到有限 batch bucket。
+- 默认 `return_word_box=False`；如果需要 word box，再单独校准。
 
-预期收益：
+收益：
 
 - 识别阶段 shape 数量从连续值变成有限集合。
 - 预编译策略命中率明显提高。
 
-### 第四阶段：检测 bucket 化
+### 检测 bucket 化
 
-目标：在真实流量显示 Det 仍有明显新 shape 延迟时再做。
+目标：控制 Det 新 shape 数量，并避免超宽 Det shape destabilize NPU execution。
 
-- 先记录真实请求的 Det shape 分布。
-- 再选择少量 bucket。
-- 用 OCR 样本回归 boxes 坐标和识别结果。
+- Det tensor 向上 padding 到有限 bucket。
+- Det tensor 超出 `OCR_OPENVINO_DET_MAX_HEIGHT` 或 `OCR_OPENVINO_DET_MAX_WIDTH` 时先等比例缩小。
+- 用 OCR 样本持续回归 boxes 坐标和识别结果。
 
 ## 风险与限制
 
@@ -266,6 +264,4 @@ width = int(48 * max(320 / 48, max_wh_ratio))
 
 ## 最终建议
 
-短期先实现第一阶段和第二阶段：`CACHE_DIR`、进程内多 shape cache、可选启动预热。这能用最小风险消除重复编译，并把高频 shape 的冷启动成本移出请求路径。
-
-如果真实请求仍频繁遇到新 Rec shape，再实施第三阶段：Rec 宽度 bucket 和固定 batch padding。检测 bucket 暂不建议立即做，应等真实 shape 统计证明它是主要问题后再推进。
+当前实现已经采用 `CACHE_DIR`、进程内多 shape cache、可选启动预热、Rec/Cls bucket 和 Det bucket。后续重点是用真实样本继续验证 OCR 文本、boxes、超宽输入稳定性，以及 `return_word_box=True` 场景下的 Rec 输出长度处理。
