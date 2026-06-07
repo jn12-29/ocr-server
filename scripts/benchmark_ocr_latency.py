@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -21,6 +22,24 @@ from PIL import Image, ImageDraw, ImageFont
 DEFAULT_RESOLUTIONS = ["640x360", "1280x720", "1920x1080", "2560x1440", "3840x2160"]
 DEFAULT_BACKENDS = ["onnxruntime", "openvino-cpu", "openvino-gpu0"]
 DEFAULT_TMP_DIR = Path(".benchmark_tmp") / "ocr_latency"
+OPENVINO_ENV_DEFAULTS = {
+    "OCR_OPENVINO_CACHE_SIZE": "16",
+    "OCR_OPENVINO_BUCKETS": "1",
+    "OCR_OPENVINO_DET_MAX_HEIGHT": "4096",
+    "OCR_OPENVINO_DET_MAX_WIDTH": "4096",
+    "OCR_OPENVINO_PREWARM": "0",
+}
+OPENVINO_ENV_KEYS = ["OCR_OPENVINO_CACHE_DIR", *OPENVINO_ENV_DEFAULTS.keys()]
+SUMMARY_BACKENDS = [
+    ("onnxruntime", "ONNX"),
+    ("openvino-cpu", "OpenVINO CPU"),
+    ("openvino-gpu0", "OpenVINO GPU0"),
+    ("openvino-npu", "OpenVINO NPU"),
+]
+COMPILED_MODEL_PATTERN = re.compile(
+    r"Compiled (?P<model>\S+) (?:(?:shape (?P<shape>\([^)]*\)))|(?P<dynamic>dynamic shape)) in (?P<seconds>\d+(?:\.\d+)?)s"
+)
+ANSI_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
 
 
 @dataclass(frozen=True)
@@ -62,6 +81,8 @@ def parse_backend(value: str) -> Backend:
         return Backend(name="openvino-cpu", kind="openvino", device_arg="cpu")
     if normalized == "openvino-gpu0":
         return Backend(name="openvino-gpu0", kind="openvino", device_arg="gpu0")
+    if normalized == "openvino-npu":
+        return Backend(name="openvino-npu", kind="openvino", device_arg="npu")
     raise argparse.ArgumentTypeError(f"Unsupported backend: {value}")
 
 
@@ -74,7 +95,7 @@ def parse_args() -> argparse.Namespace:
         action="append",
         type=parse_backend,
         default=None,
-        help="Backend to test. Repeatable. Choices: onnxruntime, openvino-cpu, openvino-gpu0.",
+        help="Backend to test. Repeatable. Choices: onnxruntime, openvino-cpu, openvino-gpu0, openvino-npu.",
     )
     parser.add_argument(
         "--resolution",
@@ -90,6 +111,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--startup-timeout", type=float, default=300.0)
     parser.add_argument("--request-timeout", type=float, default=300.0)
     parser.add_argument("--tmp-dir", type=Path, default=DEFAULT_TMP_DIR)
+    parser.add_argument(
+        "--openvino-cache-root",
+        type=Path,
+        default=None,
+        help="Root directory for per-backend OpenVINO CACHE_DIR values. Defaults to <tmp-dir>/openvino_cache.",
+    )
     parser.add_argument(
         "--output-json",
         type=Path,
@@ -183,6 +210,27 @@ def build_server_command(repo_root: Path, backend: Backend, host: str, port: int
     raise ValueError(f"Unsupported backend kind: {backend.kind}")
 
 
+def resolve_openvino_cache_root(args: argparse.Namespace) -> Path:
+    return args.openvino_cache_root or args.tmp_dir / "openvino_cache"
+
+
+def build_backend_env(backend: Backend, args: argparse.Namespace) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    if backend.kind == "openvino":
+        for key, value in OPENVINO_ENV_DEFAULTS.items():
+            env.setdefault(key, value)
+        cache_dir = resolve_openvino_cache_root(args) / backend.name
+        env["OCR_OPENVINO_CACHE_DIR"] = str(cache_dir.resolve())
+    return env
+
+
+def openvino_env_snapshot(backend: Backend, env: dict[str, str]) -> dict[str, str]:
+    if backend.kind != "openvino":
+        return {}
+    return {key: env.get(key, "") for key in OPENVINO_ENV_KEYS}
+
+
 def post_image(url: str, image_path: Path, timeout: float) -> tuple[float, dict[str, Any]]:
     boundary = "----ocr-benchmark-boundary"
     image_bytes = image_path.read_bytes()
@@ -262,7 +310,42 @@ def tail_text(path: Path, max_chars: int = 4000) -> str:
     if not path.exists():
         return ""
     data = path.read_text(encoding="utf-8", errors="replace")
-    return data[-max_chars:]
+    return ANSI_PATTERN.sub("", data[-max_chars:])
+
+
+def parse_compile_events(log_path: Path) -> list[dict[str, Any]]:
+    if not log_path.exists():
+        return []
+    data = log_path.read_text(encoding="utf-8", errors="replace")
+    events: list[dict[str, Any]] = []
+    for line in data.splitlines():
+        match = COMPILED_MODEL_PATTERN.search(line)
+        if match is None:
+            continue
+        events.append(
+            {
+                "model": match.group("model"),
+                "shape": match.group("shape") or "dynamic",
+                "seconds": float(match.group("seconds")),
+            }
+        )
+    return events
+
+
+def summarize_compile_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    by_model: dict[str, dict[str, float | int]] = {}
+    total_seconds = 0.0
+    for event in events:
+        seconds = float(event["seconds"])
+        total_seconds += seconds
+        model_summary = by_model.setdefault(
+            str(event["model"]),
+            {"count": 0, "total_s": 0.0, "max_s": 0.0},
+        )
+        model_summary["count"] = int(model_summary["count"]) + 1
+        model_summary["total_s"] = float(model_summary["total_s"]) + seconds
+        model_summary["max_s"] = max(float(model_summary["max_s"]), seconds)
+    return {"count": len(events), "total_s": total_seconds, "by_model": by_model}
 
 
 def median_for(backend_result: dict[str, Any], resolution: str) -> float | None:
@@ -298,25 +381,35 @@ def render_summary(result: dict[str, Any]) -> list[str]:
     onnx = backend_results.get("onnxruntime")
     openvino_cpu = backend_results.get("openvino-cpu")
     openvino_gpu0 = backend_results.get("openvino-gpu0")
+    openvino_npu = backend_results.get("openvino-npu")
+    header_cells = ["Resolution"]
+    header_cells.extend(f"{label} median ms" for _, label in SUMMARY_BACKENDS)
+    header_cells.extend(["Fastest median", "ONNX / fastest", "Text counts"])
+    alignment = ["---", *["---:" for _ in SUMMARY_BACKENDS], "---", "---:", "---"]
     lines = [
         "## Summary",
         "",
-        "| Resolution | ONNX median ms | OpenVINO CPU median ms | OpenVINO GPU0 median ms | Fastest median | ONNX / fastest | Text counts |",
-        "| --- | ---: | ---: | ---: | --- | ---: | --- |",
+        "| " + " | ".join(header_cells) + " |",
+        "| " + " | ".join(alignment) + " |",
     ]
 
     cpu_speedups: list[float] = []
     gpu_vs_cpu: list[float] = []
+    npu_vs_cpu: list[float] = []
+    npu_vs_gpu: list[float] = []
     text_count_mismatches = 0
     for resolution in result["resolutions"]:
-        onnx_median = median_for(onnx, resolution) if onnx else None
-        cpu_median = median_for(openvino_cpu, resolution) if openvino_cpu else None
-        gpu_median = median_for(openvino_gpu0, resolution) if openvino_gpu0 else None
-        candidates = {
-            "onnxruntime": onnx_median,
-            "openvino-cpu": cpu_median,
-            "openvino-gpu0": gpu_median,
+        medians = {
+            "onnxruntime": median_for(onnx, resolution) if onnx else None,
+            "openvino-cpu": median_for(openvino_cpu, resolution) if openvino_cpu else None,
+            "openvino-gpu0": median_for(openvino_gpu0, resolution) if openvino_gpu0 else None,
+            "openvino-npu": median_for(openvino_npu, resolution) if openvino_npu else None,
         }
+        onnx_median = medians["onnxruntime"]
+        cpu_median = medians["openvino-cpu"]
+        gpu_median = medians["openvino-gpu0"]
+        npu_median = medians["openvino-npu"]
+        candidates = {name: medians[name] for name, _ in SUMMARY_BACKENDS}
         available = {name: value for name, value in candidates.items() if value is not None}
         fastest_name = ""
         fastest_median = None
@@ -327,11 +420,16 @@ def render_summary(result: dict[str, Any]) -> list[str]:
             cpu_speedups.append(onnx_median / cpu_median)
         if gpu_median is not None and cpu_median is not None:
             gpu_vs_cpu.append(cpu_median / gpu_median)
+        if npu_median is not None and cpu_median is not None:
+            npu_vs_cpu.append(cpu_median / npu_median)
+        if npu_median is not None and gpu_median is not None:
+            npu_vs_gpu.append(gpu_median / npu_median)
 
         counts = [
             text_count_for(onnx, resolution) if onnx else None,
             text_count_for(openvino_cpu, resolution) if openvino_cpu else None,
             text_count_for(openvino_gpu0, resolution) if openvino_gpu0 else None,
+            text_count_for(openvino_npu, resolution) if openvino_npu else None,
         ]
         visible_counts = [count for count in counts if count is not None]
         if len(set(visible_counts)) > 1:
@@ -343,17 +441,10 @@ def render_summary(result: dict[str, Any]) -> list[str]:
             if onnx_median is not None and fastest_median is not None
             else None
         )
-        lines.append(
-            "| {resolution} | {onnx} | {cpu} | {gpu} | {fastest} | {ratio} | {counts} |".format(
-                resolution=resolution,
-                onnx=format_optional_ms(onnx_median),
-                cpu=format_optional_ms(cpu_median),
-                gpu=format_optional_ms(gpu_median),
-                fastest=fastest,
-                ratio=format_optional_ratio(onnx_to_fastest),
-                counts=text_counts,
-            )
-        )
+        row_cells = [resolution]
+        row_cells.extend(format_optional_ms(medians[name]) for name, _ in SUMMARY_BACKENDS)
+        row_cells.extend([fastest, format_optional_ratio(onnx_to_fastest), text_counts])
+        lines.append("| " + " | ".join(row_cells) + " |")
 
     lines.append("")
     observations: list[str] = []
@@ -371,6 +462,20 @@ def render_summary(result: dict[str, Any]) -> list[str]:
                 high=max(gpu_vs_cpu),
             )
         )
+    if npu_vs_cpu:
+        observations.append(
+            "OpenVINO NPU versus OpenVINO CPU ranged from {low:.2f}x to {high:.2f}x by median latency; values above 1.0x mean NPU was faster.".format(
+                low=min(npu_vs_cpu),
+                high=max(npu_vs_cpu),
+            )
+        )
+    if npu_vs_gpu:
+        observations.append(
+            "OpenVINO NPU versus OpenVINO GPU0 ranged from {low:.2f}x to {high:.2f}x by median latency; values above 1.0x mean NPU was faster.".format(
+                low=min(npu_vs_gpu),
+                high=max(npu_vs_gpu),
+            )
+        )
     if text_count_mismatches:
         observations.append(
             "Recognized text counts differed for {count} resolution(s), so this is a service-behavior benchmark on identical inputs rather than an isolated identical-crop model benchmark.".format(
@@ -380,6 +485,38 @@ def render_summary(result: dict[str, Any]) -> list[str]:
     lines.extend(f"- {observation}" for observation in observations)
     lines.append("")
     return lines
+
+
+def append_openvino_details(lines: list[str], backend_result: dict[str, Any]) -> None:
+    if backend_result.get("openvino_env"):
+        lines.append("- OpenVINO environment:")
+        for key, value in backend_result["openvino_env"].items():
+            lines.append(f"  - {key}: `{value}`")
+
+    compile_summary = backend_result.get("compile_summary", {})
+    if not compile_summary.get("count"):
+        lines.append("")
+        return
+
+    lines.extend(
+        [
+            "",
+            f"- OpenVINO compile events: {compile_summary['count']} totaling {compile_summary['total_s']:.3f} s",
+            "",
+            "| Model | Compile events | Total compile s | Max compile s |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
+    for model, model_summary in compile_summary["by_model"].items():
+        lines.append(
+            "| {model} | {count} | {total:.3f} | {max_s:.3f} |".format(
+                model=model,
+                count=model_summary["count"],
+                total=model_summary["total_s"],
+                max_s=model_summary["max_s"],
+            )
+        )
+    lines.append("")
 
 
 def benchmark_backend(
@@ -392,11 +529,11 @@ def benchmark_backend(
     port = args.base_port + backend_id
     log_path = args.tmp_dir / "logs" / f"{backend.name}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    env["OCR_OPENVINO_CACHE_DIR"] = str((args.tmp_dir / "openvino_cache" / backend.name).resolve())
+    env = build_backend_env(backend, args)
+    openvino_env = openvino_env_snapshot(backend, env)
     command = build_server_command(repo_root, backend, args.host, port)
     started_at = time.perf_counter()
+    startup_ms: float | None = None
 
     with log_path.open("wb") as log_file:
         process = subprocess.Popen(
@@ -436,24 +573,33 @@ def benchmark_backend(
                         "summary": summarize_latencies(latencies),
                     }
                 )
+            compile_events = parse_compile_events(log_path)
             return {
                 "backend": backend.name,
                 "kind": backend.kind,
                 "device_arg": backend.device_arg,
                 "port": port,
                 "command": command,
+                "openvino_env": openvino_env,
                 "startup_ms": startup_ms,
                 "log_path": str(log_path),
+                "compile_events": compile_events,
+                "compile_summary": summarize_compile_events(compile_events),
                 "rows": rows,
             }
         except Exception as exc:
+            compile_events = parse_compile_events(log_path)
             return {
                 "backend": backend.name,
                 "kind": backend.kind,
                 "device_arg": backend.device_arg,
                 "port": port,
                 "command": command,
+                "openvino_env": openvino_env,
                 "log_path": str(log_path),
+                "startup_ms": startup_ms,
+                "compile_events": compile_events,
+                "compile_summary": summarize_compile_events(compile_events),
                 "error": repr(exc),
                 "log_tail": tail_text(log_path),
             }
@@ -468,6 +614,7 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- Generated at: `{result['generated_at']}`",
         f"- Command: `{' '.join(result['command_line'])}`",
         f"- Temporary directory: `{result['tmp_dir']}`",
+        f"- OpenVINO cache root: `{result['openvino_cache_root']}`",
         f"- Warmup requests per resolution: {result['warmup']}",
         f"- Measured requests per resolution: {result['runs']}",
         "- Measurement scope: end-to-end HTTP `POST /ocr` latency, including upload, image decode, OCR inference, and JSON response.",
@@ -490,16 +637,33 @@ def render_markdown(result: dict[str, Any]) -> str:
                     f"- Status: failed",
                     f"- Error: `{backend_result['error']}`",
                     f"- Log: `{backend_result.get('log_path', '')}`",
-                    "",
                 ]
             )
+            if backend_result.get("startup_ms") is not None:
+                lines.append(f"- Startup time before failure: {backend_result['startup_ms']:.1f} ms")
+            append_openvino_details(lines, backend_result)
+            if backend_result.get("log_tail"):
+                lines.extend(
+                    [
+                        "- Log tail:",
+                        "",
+                        "```text",
+                        backend_result["log_tail"],
+                        "```",
+                        "",
+                    ]
+                )
             continue
 
         lines.extend(
             [
                 f"- Startup time: {backend_result['startup_ms']:.1f} ms",
                 f"- Log: `{backend_result['log_path']}`",
-                "",
+            ]
+        )
+        append_openvino_details(lines, backend_result)
+        lines.extend(
+            [
                 "| Resolution | Mean ms | Median ms | P90 ms | Min ms | Max ms | Text count | Image KB |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
@@ -530,7 +694,8 @@ def render_markdown(result: dict[str, Any]) -> str:
             "## Notes",
             "",
             "- ONNX Runtime uses the providers exposed by the installed `onnxruntime` package; install it in the current project environment before running the ONNX backend.",
-            "- OpenVINO CPU and GPU0 runs use the repository `server.py` entry point.",
+            "- OpenVINO CPU, GPU0, and NPU runs use the repository `server.py` entry point.",
+            "- OpenVINO NPU uses static bucketed shapes and may spend request time compiling each new prepared shape unless its cache has already been populated.",
             "- The ONNX Runtime run uses `scripts/benchmark_onnx_server.py`, a same-interface FastAPI server, because `server.py` does not expose a backend switch.",
             "- Raw latency samples are available in the JSON output.",
             "",
@@ -581,6 +746,7 @@ def main() -> None:
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "command_line": sys.argv,
         "tmp_dir": str(args.tmp_dir),
+        "openvino_cache_root": str(resolve_openvino_cache_root(args)),
         "warmup": args.warmup,
         "runs": args.runs,
         "resolutions": [resolution.label for resolution in resolutions],

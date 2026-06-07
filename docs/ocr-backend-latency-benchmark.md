@@ -1,8 +1,9 @@
 # OCR Backend Latency Benchmark
 
-- Generated at: `2026-06-07T19:48:23+08:00`
-- Command: `scripts\benchmark_ocr_latency.py --backend onnxruntime --backend openvino-cpu --backend openvino-gpu0 --resolution 640x360 --resolution 1280x720 --resolution 1920x1080 --resolution 2560x1440 --resolution 3840x2160 --warmup 2 --runs 8 --startup-timeout 300 --request-timeout 300 --output-json .benchmark_tmp\ocr_latency\results.json --output-md docs\ocr-backend-latency-benchmark.md`
-- Temporary directory: `.benchmark_tmp\ocr_latency`
+- Generated at: `2026-06-07T20:36:34+08:00`
+- Command: `scripts\benchmark_ocr_latency.py --backend onnxruntime --backend openvino-cpu --backend openvino-gpu0 --backend openvino-npu --resolution 640x360 --resolution 1280x720 --resolution 1920x1080 --resolution 2560x1440 --resolution 3840x2160 --warmup 2 --runs 8 --startup-timeout 600 --request-timeout 600 --base-port 18380 --tmp-dir .benchmark_tmp\ocr_latency_full_npu --openvino-cache-root .benchmark_tmp\ocr_latency_full_npu\openvino_cache --output-json .benchmark_tmp\ocr_latency_full_npu\results.json --output-md docs\ocr-backend-latency-benchmark.md`
+- Temporary directory: `.benchmark_tmp\ocr_latency_full_npu`
+- OpenVINO cache root: `.benchmark_tmp\ocr_latency_full_npu\openvino_cache`
 - Warmup requests per resolution: 2
 - Measured requests per resolution: 8
 - Measurement scope: end-to-end HTTP `POST /ocr` latency, including upload, image decode, OCR inference, and JSON response.
@@ -24,60 +25,157 @@
 
 ## Summary
 
-| Resolution | ONNX median ms | OpenVINO CPU median ms | OpenVINO GPU0 median ms | Fastest median | ONNX / fastest | Text counts |
-| --- | ---: | ---: | ---: | --- | ---: | --- |
-| 640x360 | 2359.7 | 207.5 | 262.3 | openvino-cpu 207.5 | 11.37x | 9 / 9 / 10 |
-| 1280x720 | 1805.0 | 215.8 | 280.9 | openvino-cpu 215.8 | 8.36x | 9 / 9 / 10 |
-| 1920x1080 | 1998.7 | 301.0 | 295.5 | openvino-gpu0 295.5 | 6.76x | 8 / 8 / 3 |
-| 2560x1440 | 1924.2 | 335.5 | 264.1 | openvino-gpu0 264.1 | 7.28x | 7 / 7 / 1 |
-| 3840x2160 | 1879.6 | 364.5 | 297.1 | openvino-gpu0 297.1 | 6.33x | 10 / 10 / 2 |
+| Resolution | ONNX median ms | OpenVINO CPU median ms | OpenVINO GPU0 median ms | OpenVINO NPU median ms | Fastest median | ONNX / fastest | Text counts |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| 640x360 | 2005.9 | 237.8 | 265.3 |  | openvino-cpu 237.8 | 8.44x | 9 / 9 / 10 |
+| 1280x720 | 1847.1 | 228.6 | 297.1 |  | openvino-cpu 228.6 | 8.08x | 9 / 9 / 10 |
+| 1920x1080 | 2107.7 | 315.8 | 300.2 |  | openvino-gpu0 300.2 | 7.02x | 8 / 8 / 3 |
+| 2560x1440 | 2000.4 | 347.8 | 263.3 |  | openvino-gpu0 263.3 | 7.60x | 7 / 7 / 1 |
+| 3840x2160 | 1932.0 | 381.8 | 303.3 |  | openvino-gpu0 303.3 | 6.37x | 10 / 10 / 2 |
 
-- OpenVINO CPU median latency was 5.16x to 11.37x faster than ONNX Runtime in this run.
-- OpenVINO GPU0 versus OpenVINO CPU ranged from 0.77x to 1.27x by median latency; values above 1.0x mean GPU0 was faster.
+- OpenVINO CPU median latency was 5.06x to 8.44x faster than ONNX Runtime in this run.
+- OpenVINO GPU0 versus OpenVINO CPU ranged from 0.77x to 1.32x by median latency; values above 1.0x mean GPU0 was faster.
 - Recognized text counts differed for 5 resolution(s), so this is a service-behavior benchmark on identical inputs rather than an isolated identical-crop model benchmark.
+
+## NPU Evaluation Notes
+
+OpenVINO NPU did not produce usable end-to-end latency samples in this benchmark. The first `640x360` request failed before the recognizer stage, so there is no valid NPU median, p90, or hot-cache steady-state result to compare against CPU or GPU0.
+
+- Full comparison run: NPU startup reached readiness in `3037.4 ms`, then the first request compiled 3 shapes totaling `5.252 s` before returning HTTP 500.
+- The compiled NPU shapes before failure were Det `(1, 3, 736, 1536)` and Cls `(6, 3, 48, 192)` plus `(4, 3, 48, 192)`; Rec was not reached.
+- A separate direct in-process reproduction of the same `640x360` input raised `ZE_RESULT_ERROR_DEVICE_LOST` from the OpenVINO NPU plugin during Cls inference; the HTTP benchmark logs only surface this as HTTP 500.
+- Prewarm run artifact: `.benchmark_tmp\ocr_latency_npu_prewarm_final\results.json`.
+- Prewarm run: `OCR_OPENVINO_PREWARM=1` delayed server readiness to `42151.7 ms`. The run recorded 16 compile events totaling `40.679 s`; 15 configured prewarm shapes were compiled before readiness, then the first `640x360` request still had to compile the missing Cls `(4, 3, 48, 192)` shape in `2.017 s` and failed with HTTP 500.
+- Practical conclusion: on this machine and current RapidOCR/OpenVINO NPU path, NPU is not an efficient backend for the service because it cannot complete the first synthetic OCR request. CPU is the reliable low-latency baseline; GPU0 is competitive on larger synthetic inputs but changes OCR text counts in this service-level benchmark.
 
 ## onnxruntime
 
-- Startup time: 3522.0 ms
-- Log: `.benchmark_tmp\ocr_latency\logs\onnxruntime.log`
+- Startup time: 1527.5 ms
+- Log: `.benchmark_tmp\ocr_latency_full_npu\logs\onnxruntime.log`
 
 | Resolution | Mean ms | Median ms | P90 ms | Min ms | Max ms | Text count | Image KB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 640x360 | 2360.1 | 2359.7 | 2702.6 | 1929.9 | 2702.6 | 9 | 36.3 |
-| 1280x720 | 1897.8 | 1805.0 | 2315.0 | 1618.5 | 2315.0 | 9 | 80.7 |
-| 1920x1080 | 2015.1 | 1998.7 | 2101.9 | 1912.9 | 2101.9 | 8 | 136.8 |
-| 2560x1440 | 1934.8 | 1924.2 | 2072.2 | 1860.2 | 2072.2 | 7 | 190.4 |
-| 3840x2160 | 1880.0 | 1879.6 | 1940.5 | 1831.4 | 1940.5 | 10 | 308.0 |
+| 640x360 | 1999.3 | 2005.9 | 2157.1 | 1671.5 | 2157.1 | 9 | 36.3 |
+| 1280x720 | 1851.7 | 1847.1 | 2059.0 | 1714.3 | 2059.0 | 9 | 80.7 |
+| 1920x1080 | 2072.7 | 2107.7 | 2269.8 | 1866.6 | 2269.8 | 8 | 136.8 |
+| 2560x1440 | 1970.9 | 2000.4 | 2155.5 | 1772.7 | 2155.5 | 7 | 190.4 |
+| 3840x2160 | 1922.0 | 1932.0 | 1953.9 | 1873.6 | 1953.9 | 10 | 308.0 |
 
 ## openvino-cpu
 
-- Startup time: 3035.2 ms
-- Log: `.benchmark_tmp\ocr_latency\logs\openvino-cpu.log`
+- Startup time: 3026.4 ms
+- Log: `.benchmark_tmp\ocr_latency_full_npu\logs\openvino-cpu.log`
+- OpenVINO environment:
+  - OCR_OPENVINO_CACHE_DIR: `D:\local_llm\ocr\.benchmark_tmp\ocr_latency_full_npu\openvino_cache\openvino-cpu`
+  - OCR_OPENVINO_CACHE_SIZE: `16`
+  - OCR_OPENVINO_BUCKETS: `1`
+  - OCR_OPENVINO_DET_MAX_HEIGHT: `4096`
+  - OCR_OPENVINO_DET_MAX_WIDTH: `4096`
+  - OCR_OPENVINO_PREWARM: `0`
+
+- OpenVINO compile events: 3 totaling 0.422 s
+
+| Model | Compile events | Total compile s | Max compile s |
+| --- | ---: | ---: | ---: |
+| ch_PP-OCRv4_det_mobile.onnx | 1 | 0.156 | 0.156 |
+| ch_ppocr_mobile_v2.0_cls_mobile.onnx | 1 | 0.108 | 0.108 |
+| ch_PP-OCRv4_rec_mobile.onnx | 1 | 0.158 | 0.158 |
 
 | Resolution | Mean ms | Median ms | P90 ms | Min ms | Max ms | Text count | Image KB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 640x360 | 207.8 | 207.5 | 227.7 | 189.4 | 227.7 | 9 | 36.3 |
-| 1280x720 | 213.0 | 215.8 | 226.6 | 190.6 | 226.6 | 9 | 80.7 |
-| 1920x1080 | 306.0 | 301.0 | 329.4 | 293.1 | 329.4 | 8 | 136.8 |
-| 2560x1440 | 334.0 | 335.5 | 359.7 | 303.7 | 359.7 | 7 | 190.4 |
-| 3840x2160 | 363.1 | 364.5 | 379.7 | 346.5 | 379.7 | 10 | 308.0 |
+| 640x360 | 235.0 | 237.8 | 245.5 | 212.3 | 245.5 | 9 | 36.3 |
+| 1280x720 | 231.5 | 228.6 | 260.7 | 218.6 | 260.7 | 9 | 80.7 |
+| 1920x1080 | 324.1 | 315.8 | 350.6 | 303.6 | 350.6 | 8 | 136.8 |
+| 2560x1440 | 349.9 | 347.8 | 374.1 | 326.1 | 374.1 | 7 | 190.4 |
+| 3840x2160 | 380.5 | 381.8 | 398.5 | 358.7 | 398.5 | 10 | 308.0 |
 
 ## openvino-gpu0
 
-- Startup time: 3028.5 ms
-- Log: `.benchmark_tmp\ocr_latency\logs\openvino-gpu0.log`
+- Startup time: 4571.3 ms
+- Log: `.benchmark_tmp\ocr_latency_full_npu\logs\openvino-gpu0.log`
+- OpenVINO environment:
+  - OCR_OPENVINO_CACHE_DIR: `D:\local_llm\ocr\.benchmark_tmp\ocr_latency_full_npu\openvino_cache\openvino-gpu0`
+  - OCR_OPENVINO_CACHE_SIZE: `16`
+  - OCR_OPENVINO_BUCKETS: `1`
+  - OCR_OPENVINO_DET_MAX_HEIGHT: `4096`
+  - OCR_OPENVINO_DET_MAX_WIDTH: `4096`
+  - OCR_OPENVINO_PREWARM: `0`
+
+- OpenVINO compile events: 3 totaling 3.019 s
+
+| Model | Compile events | Total compile s | Max compile s |
+| --- | ---: | ---: | ---: |
+| ch_PP-OCRv4_det_mobile.onnx | 1 | 1.770 | 1.770 |
+| ch_ppocr_mobile_v2.0_cls_mobile.onnx | 1 | 0.377 | 0.377 |
+| ch_PP-OCRv4_rec_mobile.onnx | 1 | 0.872 | 0.872 |
 
 | Resolution | Mean ms | Median ms | P90 ms | Min ms | Max ms | Text count | Image KB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 640x360 | 260.8 | 262.3 | 267.2 | 248.5 | 267.2 | 10 | 36.3 |
-| 1280x720 | 283.0 | 280.9 | 297.2 | 270.3 | 297.2 | 10 | 80.7 |
-| 1920x1080 | 299.3 | 295.5 | 313.0 | 283.4 | 313.0 | 3 | 136.8 |
-| 2560x1440 | 270.1 | 264.1 | 294.1 | 259.0 | 294.1 | 1 | 190.4 |
-| 3840x2160 | 301.2 | 297.1 | 321.6 | 285.2 | 321.6 | 2 | 308.0 |
+| 640x360 | 264.4 | 265.3 | 271.6 | 258.1 | 271.6 | 10 | 36.3 |
+| 1280x720 | 295.0 | 297.1 | 314.2 | 274.9 | 314.2 | 10 | 80.7 |
+| 1920x1080 | 297.0 | 300.2 | 322.4 | 273.9 | 322.4 | 3 | 136.8 |
+| 2560x1440 | 270.0 | 263.3 | 329.8 | 236.6 | 329.8 | 1 | 190.4 |
+| 3840x2160 | 303.6 | 303.3 | 326.5 | 279.7 | 326.5 | 2 | 308.0 |
+
+## openvino-npu
+
+- Status: failed
+- Error: `<HTTPError 500: 'Internal Server Error'>`
+- Log: `.benchmark_tmp\ocr_latency_full_npu\logs\openvino-npu.log`
+- Startup time before failure: 3037.4 ms
+- OpenVINO environment:
+  - OCR_OPENVINO_CACHE_DIR: `D:\local_llm\ocr\.benchmark_tmp\ocr_latency_full_npu\openvino_cache\openvino-npu`
+  - OCR_OPENVINO_CACHE_SIZE: `16`
+  - OCR_OPENVINO_BUCKETS: `1`
+  - OCR_OPENVINO_DET_MAX_HEIGHT: `4096`
+  - OCR_OPENVINO_DET_MAX_WIDTH: `4096`
+  - OCR_OPENVINO_PREWARM: `0`
+
+- OpenVINO compile events: 3 totaling 5.252 s
+
+| Model | Compile events | Total compile s | Max compile s |
+| --- | ---: | ---: | ---: |
+| ch_PP-OCRv4_det_mobile.onnx | 1 | 2.460 | 2.460 |
+| ch_ppocr_mobile_v2.0_cls_mobile.onnx | 2 | 2.792 | 1.486 |
+
+- Log tail:
+
+```text
+[INFO] 2026-06-07 20:39:03,936 [RapidOCR] base.py:22: Using engine_name: openvino
+[INFO] 2026-06-07 20:39:04,552 [RapidOCR] server.py:215: Using OpenVINO cache dir: D:\local_llm\ocr\.benchmark_tmp\ocr_latency_full_npu\openvino_cache\openvino-npu
+[INFO] 2026-06-07 20:39:04,555 [RapidOCR] download_file.py:60: File exists and is valid: D:\local_llm\ocr\.venv\Lib\site-packages\rapidocr\models\ch_PP-OCRv4_det_mobile.onnx
+[INFO] 2026-06-07 20:39:04,555 [RapidOCR] server.py:178: Using D:\local_llm\ocr\.venv\Lib\site-packages\rapidocr\models\ch_PP-OCRv4_det_mobile.onnx
+[INFO] 2026-06-07 20:39:04,555 [RapidOCR] server.py:179: Using OpenVINO device: NPU
+[INFO] 2026-06-07 20:39:04,581 [RapidOCR] base.py:22: Using engine_name: openvino
+[INFO] 2026-06-07 20:39:05,109 [RapidOCR] server.py:215: Using OpenVINO cache dir: D:\local_llm\ocr\.benchmark_tmp\ocr_latency_full_npu\openvino_cache\openvino-npu
+[INFO] 2026-06-07 20:39:05,110 [RapidOCR] download_file.py:60: File exists and is valid: D:\local_llm\ocr\.venv\Lib\site-packages\rapidocr\models\ch_ppocr_mobile_v2.0_cls_mobile.onnx
+[INFO] 2026-06-07 20:39:05,110 [RapidOCR] server.py:178: Using D:\local_llm\ocr\.venv\Lib\site-packages\rapidocr\models\ch_ppocr_mobile_v2.0_cls_mobile.onnx
+[INFO] 2026-06-07 20:39:05,110 [RapidOCR] server.py:179: Using OpenVINO device: NPU
+[INFO] 2026-06-07 20:39:05,120 [RapidOCR] base.py:22: Using engine_name: openvino
+[INFO] 2026-06-07 20:39:05,123 [RapidOCR] server.py:215: Using OpenVINO cache dir: D:\local_llm\ocr\.benchmark_tmp\ocr_latency_full_npu\openvino_cache\openvino-npu
+[INFO] 2026-06-07 20:39:05,128 [RapidOCR] download_file.py:60: File exists and is valid: D:\local_llm\ocr\.venv\Lib\site-packages\rapidocr\models\ch_PP-OCRv4_rec_mobile.onnx
+[INFO] 2026-06-07 20:39:05,129 [RapidOCR] server.py:178: Using D:\local_llm\ocr\.venv\Lib\site-packages\rapidocr\models\ch_PP-OCRv4_rec_mobile.onnx
+[INFO] 2026-06-07 20:39:05,129 [RapidOCR] server.py:179: Using OpenVINO device: NPU
+INFO:     Started server process [26332]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:18383 (Press CTRL+C to quit)
+INFO:     127.0.0.1:18593 - "GET /openapi.json HTTP/1.1" 200 OK
+[INFO] 2026-06-07 20:39:06,379 [RapidOCR] server.py:232: Prepared ch_PP-OCRv4_det_mobile.onnx input: original=(1, 3, 736, 1312) scaled=(1, 3, 736, 1312) prepared=(1, 3, 736, 1536) scale=1.000
+[INFO] 2026-06-07 20:39:06,410 [RapidOCR] server.py:344: Compiling ch_PP-OCRv4_det_mobile.onnx for OpenVINO device NPU with input shape (1, 3, 736, 1536) (original=(1, 3, 736, 1312), scale=1.000)
+[INFO] 2026-06-07 20:39:08,871 [RapidOCR] server.py:354: Compiled ch_PP-OCRv4_det_mobile.onnx shape (1, 3, 736, 1536) in 2.460s
+[INFO] 2026-06-07 20:39:09,010 [RapidOCR] server.py:344: Compiling ch_ppocr_mobile_v2.0_cls_mobile.onnx for OpenVINO device NPU with input shape (6, 3, 48, 192) (original=(6, 3, 48, 192), scale=1.000)
+[INFO] 2026-06-07 20:39:10,316 [RapidOCR] server.py:354: Compiled ch_ppocr_mobile_v2.0_cls_mobile.onnx shape (6, 3, 48, 192) in 1.306s
+[INFO] 2026-06-07 20:39:12,777 [RapidOCR] server.py:344: Compiling ch_ppocr_mobile_v2.0_cls_mobile.onnx for OpenVINO device NPU with input shape (4, 3, 48, 192) (original=(4, 3, 48, 192), scale=1.000)
+[INFO] 2026-06-07 20:39:14,263 [RapidOCR] server.py:354: Compiled ch_ppocr_mobile_v2.0_cls_mobile.onnx shape (4, 3, 48, 192) in 1.486s
+INFO:     127.0.0.1:18595 - "POST /ocr HTTP/1.1" 500 Internal Server Error
+
+```
 
 ## Notes
 
 - ONNX Runtime uses the providers exposed by the installed `onnxruntime` package; install it in the current project environment before running the ONNX backend.
-- OpenVINO CPU and GPU0 runs use the repository `server.py` entry point.
+- OpenVINO CPU, GPU0, and NPU runs use the repository `server.py` entry point.
+- OpenVINO NPU uses static bucketed shapes and may spend request time compiling each new prepared shape unless its cache has already been populated.
 - The ONNX Runtime run uses `scripts/benchmark_onnx_server.py`, a same-interface FastAPI server, because `server.py` does not expose a backend switch.
 - Raw latency samples are available in the JSON output.
