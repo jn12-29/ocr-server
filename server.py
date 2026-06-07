@@ -27,10 +27,13 @@ import rapidocr.inference_engine.openvino.main as rapidocr_openvino_main
 
 
 def normalize_openvino_device(device_name: str) -> str:
-    lower_name = device_name.lower()
+    normalized_name = device_name.strip()
+    lower_name = normalized_name.lower()
     if lower_name in {"cpu", "npu"}:
         return lower_name.upper()
-    return device_name
+    if lower_name in {"gpu0", "gpu.0"}:
+        return "GPU.0"
+    return normalized_name
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -39,7 +42,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument(
         "--device",
-        choices=["cpu", "npu"],
+        choices=["cpu", "npu", "gpu0"],
         default=None,
         type=str.lower,
         help="OpenVINO device for RapidOCR models.",
@@ -55,9 +58,10 @@ CLI_ARGS = parse_args(sys.argv[1:]) if __name__ == "__main__" else None
 CONFIGURED_OPENVINO_DEVICE = (
     CLI_ARGS.device
     if CLI_ARGS is not None and CLI_ARGS.device is not None
-    else os.getenv("OCR_OPENVINO_DEVICE", "NPU")
+    else os.getenv("OCR_OPENVINO_DEVICE", "CPU")
 )
 OPENVINO_DEVICE = normalize_openvino_device(CONFIGURED_OPENVINO_DEVICE)
+DYNAMIC_OPENVINO_DEVICES = {"CPU", "GPU.0"}
 OPENVINO_CACHE_DIR = os.getenv("OCR_OPENVINO_CACHE_DIR", ".openvino_cache")
 OPENVINO_CACHE_SIZE = int(os.getenv("OCR_OPENVINO_CACHE_SIZE", "16"))
 OPENVINO_BUCKETS = os.getenv("OCR_OPENVINO_BUCKETS", "1") != "0"
@@ -178,13 +182,13 @@ def patch_rapidocr_openvino_device(device_name: str) -> None:
             self.compiled_shape = None
             self._requests = OrderedDict()
             self._lock = RLock()
-            if self.device_name == "CPU":
+            if self.device_name in DYNAMIC_OPENVINO_DEVICES:
                 self.session = self._compile_dynamic_model()
 
         def __call__(self, input_content: np.ndarray) -> np.ndarray:
             try:
                 with self._lock:
-                    if self.device_name == "CPU":
+                    if self.device_name in DYNAMIC_OPENVINO_DEVICES:
                         self.session.infer(inputs=[input_content])
                         return self.session.get_output_tensor().data.copy()
 
@@ -356,7 +360,7 @@ def patch_rapidocr_openvino_device(device_name: str) -> None:
             return compile_model.create_infer_request()
 
         def prewarm(self, input_shape) -> None:
-            if self.device_name == "CPU":
+            if self.device_name in DYNAMIC_OPENVINO_DEVICES:
                 return
 
             with self._lock:

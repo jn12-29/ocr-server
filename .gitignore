@@ -2,5 +2,5 @@
 __pycache__/
 *.py[cod]
 .openvino_cache*/
+.benchmark_tmp/
 *.log
-
