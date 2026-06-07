@@ -63,10 +63,10 @@ curl.exe -X POST "http://127.0.0.1:8080/ocr" -F "file=@test.png"
 uv run python -c "from openvino import Core; c=Core(); print(c.available_devices); [print(d, c.get_property(d, 'FULL_DEVICE_NAME')) for d in c.available_devices]"
 ```
 
-确认 `server.py` 可编译：
+确认服务模块可编译：
 
 ```powershell
-uv run python -m py_compile server.py
+uv run python -m py_compile server.py ocr_engine.py openvino_config.py openvino_session.py
 ```
 
 ## OpenVINO NPU 优化开关

@@ -18,14 +18,14 @@
 - 本机常用启动命令记录在 `run.txt`，至少保留 CPU、GPU0 和 NPU 示例。
 - 同步环境：`uv sync`
 - 安装依赖：`uv add <package>`
-- 语法检查：`uv run python -m py_compile server.py`
+- 语法检查：`uv run python -m py_compile server.py ocr_engine.py openvino_config.py openvino_session.py`
 - 查看 OpenVINO 设备：`uv run python -c "from openvino import Core; c=Core(); print(c.available_devices)"`
 - 查看依赖：`uv tree`
 
 ## 当前运行约定
 
 - 默认 OpenVINO 设备为 `CPU`，启动服务时优先通过 `--device cpu|npu|gpu0` 指定，也可通过 `OCR_OPENVINO_DEVICE` 覆盖。
-- RapidOCR 的 OpenVINO 原实现固定编译到 `CPU`，本项目在 `server.py` 中替换 session，使 Det/Cls/Rec 三段模型编译到指定 OpenVINO 设备。
+- RapidOCR 的 OpenVINO 原实现固定编译到 `CPU`，本项目在 `openvino_session.py` 中替换 session，使 Det/Cls/Rec 三段模型编译到指定 OpenVINO 设备。
 - CPU 路径使用 OpenVINO 动态输入模型，启动时每个模型编译一次。
 - GPU0 路径映射到 OpenVINO `GPU.0`，使用动态输入模型，启动时每个模型编译一次。
 - Intel NPU 不接受 RapidOCR 默认 ONNX 模型的完全动态 shape；NPU 路径会把输入映射到有限 bucket，再做静态 reshape 编译。
